@@ -1,0 +1,193 @@
+-- Tüm vücut için parça-bazlı LOS highlight
+-- Görünen her parça SARI, görünmeyen KIRMIZI (ADMIN/DEBUG)
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local me = Players.LocalPlayer
+
+-- === Ayarlar (FPS için bunlarla oyna) ===
+local TICK_INTERVAL    = 0.06      -- her tarama adımı aralığı
+local MAX_DISTANCE     = 220       -- bu mesafeden uzaktakileri tarama
+local FOV_DOT_MIN      = 0.05      -- kamera bakış konisi (0..1)
+local PARTS_PER_TICK   = 16        -- her hedef oyuncuda tik başına kaç parça kontrol edilsin
+-- Not: "tümünü her tikte tara" dersen PARTS_PER_TICK = math.huge yapabilirsin (FPS düşebilir)
+
+local COLOR_YELLOW     = Color3.fromRGB(255, 220, 0)
+local COLOR_RED        = Color3.fromRGB(255, 80, 80)
+local DEPTH_MODE       = Enum.HighlightDepthMode.AlwaysOnTop
+
+-- === Durum tabloları ===
+local targets = {}
+local perTarget = {}
+
+-- Yardımcı: Parçaya highlight kur
+local function ensureHL(p, part)
+	local t = perTarget[p]; if not t then return end
+	local map = t.hl
+	local hl = map[part]
+	if not hl or hl.Parent == nil then
+		hl = Instance.new("Highlight")
+		hl.Name = "PartHL"
+		hl.Adornee = part
+		hl.FillTransparency = 0.2
+		hl.OutlineTransparency = 1  -- ✅ Çizgi tamamen gizlendi
+		hl.FillColor = COLOR_RED
+		hl.DepthMode = DEPTH_MODE
+		hl.Parent = part
+		map[part] = hl
+	end
+	return hl
+end
+
+-- Ucuz ön-eleme: çok uzak / FOV dışında ise parçaları kırmızıda bırak
+local function cheapPass(char)
+	local cam = workspace.CurrentCamera
+	if not cam then return false end
+	local hrp = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+	if not hrp then return false end
+
+	local v = hrp.Position - cam.CFrame.Position
+	if v.Magnitude > MAX_DISTANCE then return false end
+	if cam.CFrame.LookVector:Dot(v.Unit) < FOV_DOT_MIN then return false end
+
+	local _, onScreen = cam:WorldToViewportPoint(hrp.Position)
+	return onScreen
+end
+
+-- Raycast (kamera -> part merkezi)
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+local function isPartVisible(part, targetChar)
+	local cam = workspace.CurrentCamera
+	if not cam then return false end
+	rayParams.FilterDescendantsInstances = { me.Character }
+
+	local origin = cam.CFrame.Position
+	local dir = part.Position - origin
+	if dir.Magnitude < 0.1 then return true end
+
+	local hit = workspace:Raycast(origin, dir, rayParams)
+	if not hit then return true end
+	return hit.Instance:IsDescendantOf(targetChar)
+end
+
+-- Hedeften tüm BasePart'leri topla
+local function collectParts(char)
+	local list = {}
+	for _, d in ipairs(char:GetDescendants()) do
+		if d:IsA("BasePart") then
+			table.insert(list, d)
+		end
+	end
+	return list
+end
+
+-- Hedef oyuncu için state kur
+local function initTarget(p)
+	if p == me then return end
+	local char = p.Character
+	if not char then return end
+
+	perTarget[p] = {
+		char = char,
+		parts = collectParts(char),
+		idx = 1,
+		hl = {},
+	}
+
+	for _, part in ipairs(perTarget[p].parts) do
+		ensureHL(p, part)
+	end
+end
+
+-- Temizlik
+local function cleanupTarget(p)
+	local t = perTarget[p]
+	if not t then return end
+	for part, hl in pairs(t.hl) do
+		if hl and hl.Parent then hl:Destroy() end
+	end
+	perTarget[p] = nil
+end
+
+-- Karakter yenilenince parçaları yeniden topla
+local function onCharacterAdded(p, char)
+	cleanupTarget(p)
+	task.delay(0.1, function()
+		initTarget(p)
+	end)
+end
+
+-- Oyuncu listesi kurulumu
+local function trackPlayer(p)
+	if p == me then return end
+	p.CharacterAdded:Connect(function(c) onCharacterAdded(p, c) end)
+	p.CharacterRemoving:Connect(function() cleanupTarget(p) end)
+	if p.Character then initTarget(p) end
+end
+
+for _, p in ipairs(Players:GetPlayers()) do trackPlayer(p) end
+Players.PlayerAdded:Connect(trackPlayer)
+Players.PlayerRemoving:Connect(cleanupTarget)
+
+-- Ana döngü
+local accum = 0
+RunService.Heartbeat:Connect(function(dt)
+	accum += dt
+	if accum < TICK_INTERVAL then return end
+	accum = 0
+
+	for _, p in ipairs(Players:GetPlayers()) do
+		local t = perTarget[p]
+		if t and t.char and t.char.Parent then
+			if math.random() < 0.1 then
+				local currentCount = #t.parts
+				local latest = collectParts(t.char)
+				if #latest ~= currentCount then
+					local known = {}
+					for _, part in ipairs(t.parts) do known[part] = true end
+					for _, part in ipairs(latest) do
+						if not known[part] then
+							table.insert(t.parts, part)
+							ensureHL(p, part)
+						end
+					end
+				end
+			end
+
+			if not cheapPass(t.char) then
+				local n = #t.parts
+				if n > 0 then
+					local count = math.min(PARTS_PER_TICK, n)
+					for i = 1, count do
+						if t.idx > n then t.idx = 1 end
+						local part = t.parts[t.idx]
+						t.idx += 1
+						if part and part.Parent then
+							local hl = ensureHL(p, part)
+							if hl then hl.FillColor = COLOR_RED end
+						end
+					end
+				end
+			else
+				local n = #t.parts
+				if n > 0 then
+					local perTick = PARTS_PER_TICK
+					if perTick == math.huge then perTick = n end
+					for i = 1, math.min(perTick, n) do
+						if t.idx > n then t.idx = 1 end
+						local part = t.parts[t.idx]
+						t.idx += 1
+						if part and part.Parent then
+							local hl = ensureHL(p, part)
+							if hl then
+								local vis = isPartVisible(part, t.char)
+								hl.FillColor = vis and COLOR_YELLOW or COLOR_RED
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+end)
